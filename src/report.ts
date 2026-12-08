@@ -1,5 +1,10 @@
 import type { SQL } from "bun";
-import { humanizeEventName } from "./events";
+import {
+  BOUNCE_BAND,
+  ENGAGEMENT_BANDS,
+  type EngagementBand,
+  humanizeEventName,
+} from "./events";
 
 // The read side: a few plain queries a site can build its own report on. No
 // rendering. Visitor hashes rotate daily, so "visitors" over a range is the
@@ -10,6 +15,25 @@ export interface Period {
   from: Date;
   /** Exclusive. */
   to: Date;
+}
+
+export interface EngagedOptions {
+  /**
+   * From this instant, count only visitors who stayed on at least one page for
+   * five seconds or more (a `page_engaged` beacon above the bounce band, sent
+   * the same day). Before it, every visitor counts, so a site can pass the
+   * moment it started sending beacons (`firstSeen("page_engaged")`) and keep
+   * its older days. Leave it out to count everyone.
+   */
+  engagedFrom?: Date | null;
+}
+
+export interface EngagementRow {
+  band: EngagementBand;
+  /** Pages left in this band. */
+  count: number;
+  /** Daily-unique visitors who left a page in this band. */
+  visitors: number;
 }
 
 export interface Kpis {
@@ -71,6 +95,13 @@ export const DIMENSIONS = [
 
 export type Dimension = (typeof DIMENSIONS)[number];
 
+export interface BreakdownOptions extends EngagedOptions {
+  /** Default "page_view". */
+  event?: string;
+  /** Default 10. */
+  limit?: number;
+}
+
 const iso = (date: Date): string => date.toISOString();
 
 export const createReport = (
@@ -85,9 +116,21 @@ export const createReport = (
   const labelFor = (name: string): string =>
     lexicon[name] ?? humanizeEventName(name);
 
+  // The clause every read that honours `engagedFrom` adds: an event before the
+  // cutoff counts, and one after it counts only if its visitor (a daily hash)
+  // sent a page_engaged beacon above the bounce band in the period.
+  const engaged = ({ from, to }: Period, { engagedFrom }: EngagedOptions) =>
+    engagedFrom
+      ? db`AND (occurred_at < ${iso(engagedFrom)} OR visitor_hash IN (
+          SELECT visitor_hash FROM analytics_event
+          WHERE name = 'page_engaged' AND props->>'seconds' <> ${BOUNCE_BAND}
+            AND occurred_at >= ${iso(from)} AND occurred_at < ${iso(to)}
+        ))`
+      : db``;
+
   const kpis = async (
     { from, to }: Period,
-    options: { events?: readonly string[] } = {},
+    options: { events?: readonly string[] } & EngagedOptions = {},
   ): Promise<Kpis> => {
     const [row] = await db`
       SELECT
@@ -96,6 +139,7 @@ export const createReport = (
         count(*)::int AS events
       FROM analytics_event
       WHERE occurred_at >= ${iso(from)} AND occurred_at < ${iso(to)}
+        ${engaged({ from, to }, options)}
     `;
     const r = row as { visitors: number; page_views: number; events: number };
 
@@ -129,6 +173,7 @@ export const createReport = (
   const timeSeries = async (
     { from, to }: Period,
     unit: "day" | "week" = "day",
+    options: EngagedOptions = {},
   ): Promise<SeriesPoint[]> => {
     const rows = await db`
       WITH buckets AS (
@@ -145,6 +190,7 @@ export const createReport = (
           count(*) FILTER (WHERE name = 'page_view')::int AS page_views
         FROM analytics_event
         WHERE occurred_at >= ${iso(from)} AND occurred_at < ${iso(to)}
+          ${engaged({ from, to }, options)}
         GROUP BY 1
       )
       SELECT to_char(b.bucket, 'YYYY-MM-DD') AS bucket,
@@ -198,7 +244,7 @@ export const createReport = (
   const propBreakdown = async (
     { from, to }: Period,
     key: string,
-    options: { event?: string; limit?: number } = {},
+    options: BreakdownOptions = {},
   ): Promise<Tally[]> => {
     if (!PROP_KEY.test(key)) {
       throw new Error(`billet-analytics: unusable prop key "${key}"`);
@@ -209,6 +255,7 @@ export const createReport = (
       FROM analytics_event
       WHERE name = ${options.event ?? "page_view"} AND props->>${key} IS NOT NULL
         AND occurred_at >= ${iso(from)} AND occurred_at < ${iso(to)}
+        ${engaged({ from, to }, options)}
       GROUP BY 1 ORDER BY visitors DESC, count DESC, label
       LIMIT ${options.limit ?? 10}
     `;
@@ -218,7 +265,7 @@ export const createReport = (
   const breakdown = async (
     period: Period,
     dimension: Dimension | PropDimension,
-    options: { event?: string; limit?: number } = {},
+    options: BreakdownOptions = {},
   ): Promise<Tally[]> => {
     if (typeof dimension === "object") {
       return propBreakdown(period, dimension.prop, options);
@@ -235,6 +282,7 @@ export const createReport = (
       FROM analytics_event
       WHERE name = ${options.event ?? "page_view"} AND ${column} IS NOT NULL
         AND occurred_at >= ${iso(from)} AND occurred_at < ${iso(to)}
+        ${engaged({ from, to }, options)}
       GROUP BY 1 ORDER BY visitors DESC, count DESC, label
       LIMIT ${options.limit ?? 10}
     `;
@@ -257,5 +305,39 @@ export const createReport = (
     }));
   };
 
-  return { kpis, timeSeries, eventSeries, breakdown, eventTallies };
+  // Every band, in order, with zeros: a histogram has no missing bars.
+  const engagement = async ({ from, to }: Period): Promise<EngagementRow[]> => {
+    const rows = (await db`
+      SELECT props->>'seconds' AS band, count(*)::int AS count,
+             count(DISTINCT visitor_hash)::int AS visitors
+      FROM analytics_event
+      WHERE name = 'page_engaged'
+        AND occurred_at >= ${iso(from)} AND occurred_at < ${iso(to)}
+      GROUP BY 1
+    `) as { band: string; count: number; visitors: number }[];
+    return ENGAGEMENT_BANDS.map((band) => {
+      const row = rows.find((r) => r.band === band);
+      return { band, count: row?.count ?? 0, visitors: row?.visitors ?? 0 };
+    });
+  };
+
+  // The hour an event was first stored, or null if it never was. Hours, not
+  // instants: that is all `occurred_at` holds.
+  const firstSeen = async (name: string): Promise<Date | null> => {
+    const [row] = await db`
+      SELECT min(occurred_at) AS first FROM analytics_event WHERE name = ${name}
+    `;
+    const first = (row as { first: Date | string | null } | undefined)?.first;
+    return first ? new Date(first) : null;
+  };
+
+  return {
+    kpis,
+    timeSeries,
+    eventSeries,
+    breakdown,
+    eventTallies,
+    engagement,
+    firstSeen,
+  };
 };

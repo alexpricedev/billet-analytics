@@ -97,6 +97,19 @@ describe("events", () => {
     expect(() =>
       mergeRegistry({ page_view: { source: "client" } } as const),
     ).toThrow(/built-in/);
+    expect(() =>
+      mergeRegistry({ page_engaged: { source: "client" } } as const),
+    ).toThrow(/built-in/);
+  });
+
+  test("page_engaged keeps a band and drops anything else", () => {
+    expect(sanitizeProps(EVENTS, "page_engaged", { seconds: "5-30" })).toEqual({
+      seconds: "5-30",
+    });
+    expect(sanitizeProps(EVENTS, "page_engaged", { seconds: "12" })).toEqual(
+      {},
+    );
+    expect(sanitizeProps(EVENTS, "page_engaged", { seconds: 12 })).toEqual({});
   });
 
   test("humanizeEventName turns an identifier into a sentence", () => {
@@ -113,6 +126,7 @@ describe("events", () => {
       form_submit: "Form submit",
       not_found: "Not found",
       server_error: "Server error",
+      page_engaged: "Time on page",
       interest_registered: "Interest registered",
       cta_click: "Cta click",
       magic_link_verified: "Magic link verified",

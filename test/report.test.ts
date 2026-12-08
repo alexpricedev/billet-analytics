@@ -266,3 +266,97 @@ describe("report", () => {
     expect(series.map((p) => p.bucket)).toEqual(["2026-10-06", "2026-10-07"]);
   });
 });
+
+// One person reads, one leaves inside five seconds, one never runs JavaScript —
+// on 6 October, after the beacon went live. On the 5th, before it, one visit.
+describe("report: engagement", () => {
+  const seedEngagement = async () => {
+    await db`INSERT INTO analytics_event
+      (occurred_at, name, source, visitor_hash, route, referrer_host, device, browser, props)
+    VALUES
+      ('2026-10-05T09:00:00Z', 'page_view', 'server', 'early', '/', NULL, 'desktop', 'Chrome', '{}'),
+      ('2026-10-06T09:00:00Z', 'page_view', 'server', 'reader', '/', 'google.com', 'desktop', 'Chrome', '{}'),
+      ('2026-10-06T09:00:00Z', 'page_view', 'server', 'reader', '/about', NULL, 'desktop', 'Chrome', '{}'),
+      ('2026-10-06T09:00:00Z', 'page_engaged', 'client', 'reader', '/', NULL, 'desktop', 'Chrome', '{"seconds":"30-120"}'),
+      ('2026-10-06T09:00:00Z', 'page_engaged', 'client', 'reader', '/about', NULL, 'desktop', 'Chrome', '{"seconds":"0-5"}'),
+      ('2026-10-06T10:00:00Z', 'page_view', 'server', 'bouncer', '/', 'spam.example', 'mobile', 'Safari', '{}'),
+      ('2026-10-06T10:00:00Z', 'page_engaged', 'client', 'bouncer', '/', NULL, 'mobile', 'Safari', '{"seconds":"0-5"}'),
+      ('2026-10-06T11:00:00Z', 'page_view', 'server', 'nojs', '/pricing', 'spam.example', 'desktop', 'Chrome', '{}')`;
+  };
+
+  // 5 and 6 October, UK time; the beacon went live at 06:00 UTC on the 6th.
+  const twoDays = {
+    from: new Date("2026-10-04T23:00:00Z"),
+    to: new Date("2026-10-06T23:00:00Z"),
+  };
+  const engagedFrom = new Date("2026-10-06T06:00:00Z");
+
+  beforeAll(resetSchema);
+  beforeEach(async () => {
+    await truncate();
+    await seedEngagement();
+  });
+
+  test("engagement is every band in order, with zeros", async () => {
+    expect(await report.engagement(twoDays)).toEqual([
+      { band: "0-5", count: 2, visitors: 2 },
+      { band: "5-30", count: 0, visitors: 0 },
+      { band: "30-120", count: 1, visitors: 1 },
+      { band: "120-600", count: 0, visitors: 0 },
+      { band: "600+", count: 0, visitors: 0 },
+    ]);
+  });
+
+  test("kpis count everyone without engagedFrom", async () => {
+    const kpis = await report.kpis(twoDays);
+    expect(kpis.visitors).toBe(4);
+    expect(kpis.pageViews).toBe(5);
+  });
+
+  test("kpis after engagedFrom count only visitors who stayed five seconds", async () => {
+    const kpis = await report.kpis(twoDays, { engagedFrom });
+    // "early" predates the cutoff and still counts; "bouncer" and "nojs" don't.
+    expect(kpis.visitors).toBe(2);
+    expect(kpis.pageViews).toBe(3);
+  });
+
+  test("kpis' named counts are never filtered", async () => {
+    await db`INSERT INTO analytics_event (occurred_at, name, source, visitor_hash)
+      VALUES ('2026-10-06T12:00:00Z', 'signup_requested', 'server', 'nojs')`;
+    const { counts } = await report.kpis(twoDays, {
+      engagedFrom,
+      events: ["signup_requested"],
+    });
+    expect(counts).toEqual({ signup_requested: 1 });
+  });
+
+  test("timeSeries honours engagedFrom per bucket", async () => {
+    expect(await report.timeSeries(twoDays, "day", { engagedFrom })).toEqual([
+      { bucket: "2026-10-05", visitors: 1, pageViews: 1 },
+      { bucket: "2026-10-06", visitors: 1, pageViews: 2 },
+    ]);
+  });
+
+  test("breakdowns honour engagedFrom, by column and by prop", async () => {
+    expect(
+      await report.breakdown(twoDays, "referrer_host", { engagedFrom }),
+    ).toEqual([{ label: "google.com", count: 1, visitors: 1 }]);
+    expect(
+      await report.breakdown(
+        twoDays,
+        { prop: "seconds" },
+        { event: "page_engaged", engagedFrom },
+      ),
+    ).toEqual([
+      { label: "0-5", count: 1, visitors: 1 },
+      { label: "30-120", count: 1, visitors: 1 },
+    ]);
+  });
+
+  test("firstSeen is the first stored hour of an event, or null", async () => {
+    expect(await report.firstSeen("page_engaged")).toEqual(
+      new Date("2026-10-06T09:00:00Z"),
+    );
+    expect(await report.firstSeen("never_seen")).toBeNull();
+  });
+});

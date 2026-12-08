@@ -102,6 +102,20 @@ describe("events endpoint", () => {
     expect(await waitForRows(rows, 0)).toHaveLength(0);
   });
 
+  test("records the built-in page_engaged whatever the site registers", async () => {
+    await make().handleEvents(
+      beacon({ name: "page_engaged", props: { seconds: "30-120" }, path: "/" }),
+    );
+    expect(await waitForRows(rows, 1)).toEqual([
+      {
+        name: "page_engaged",
+        source: "client",
+        route: "/",
+        props: { seconds: "30-120" },
+      },
+    ]);
+  });
+
   test("drops unknown and server-only event names", async () => {
     const analytics = make();
     await analytics.handleEvents(beacon({ name: "made_up" }));

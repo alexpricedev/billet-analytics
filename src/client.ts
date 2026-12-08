@@ -2,7 +2,12 @@
 // server. Stores nothing in the browser; the server attributes and anonymises
 // each beacon, and drops any event name or prop it hasn't allow-listed.
 
-import type { ClientEventName, EventRegistry, PropsOf } from "./events";
+import {
+  type ClientEventName,
+  type EventRegistry,
+  engagementBand,
+  type PropsOf,
+} from "./events";
 
 export type { ClientEventName } from "./events";
 
@@ -102,3 +107,74 @@ export const createClient = <E extends EventRegistry>(
 ): Client<E> => ({
   send: (name, props) => send(name, (props ?? {}) as ClientProps, options),
 });
+
+let stopEngagement: (() => void) | null = null;
+
+/**
+ * Report how long this page was visible, once, as a `page_engaged` beacon
+ * carrying a band (`"0-5"` … `"600+"` seconds). Call it once per page load;
+ * a second call while it is armed returns the same stop function rather than
+ * timing the page twice.
+ *
+ * Only visible time counts: a background tab isn't reading. The beacon goes
+ * when the page is first hidden — a tab switch, a navigation, a close — which
+ * is the last moment a mobile browser reliably runs script, so time spent
+ * after a reader returns to the tab is not counted. A page restored from the
+ * back/forward cache is a new view and is timed afresh.
+ *
+ * A crawler that doesn't run JavaScript never sends one, and one that does
+ * mostly leaves inside five seconds, which is what the report's `engagedFrom`
+ * option leans on.
+ */
+export const trackEngagement = (options: SendOptions = {}): (() => void) => {
+  if (stopEngagement) return stopEngagement;
+  try {
+    let visibleMs = 0;
+    let since: number | null = null;
+    let sent = false;
+
+    const showing = () =>
+      document.visibilityState === "visible" &&
+      !(document as { prerendering?: boolean }).prerendering;
+    const resume = () => {
+      if (!sent && since === null && showing()) since = performance.now();
+    };
+    const pause = () => {
+      if (since !== null) visibleMs += performance.now() - since;
+      since = null;
+    };
+    const flush = () => {
+      if (sent) return;
+      pause();
+      sent = true;
+      send("page_engaged", { seconds: engagementBand(visibleMs) }, options);
+    };
+
+    const onVisibility = () =>
+      document.visibilityState === "hidden" ? flush() : resume();
+    const onShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      visibleMs = 0;
+      since = null;
+      sent = false;
+      resume();
+    };
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    document.addEventListener("visibilitychange", onVisibility, { signal });
+    document.addEventListener("prerenderingchange", resume, { signal });
+    addEventListener("pagehide", flush, { signal });
+    addEventListener("pageshow", onShow, { signal });
+    resume();
+
+    stopEngagement = () => {
+      controller.abort();
+      stopEngagement = null;
+    };
+    return stopEngagement;
+  } catch {
+    // Analytics must never break the page.
+    return () => {};
+  }
+};

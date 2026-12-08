@@ -49,7 +49,7 @@ changing any privacy default.
 - **Package**: `@alexpricedev/billet-analytics`
 - **Install**: `bun add @alexpricedev/billet-analytics` from npm (see [Install and add the migration](#1-install-and-add-the-migration))
 - **Runtime**: Bun ≥ 1.2, PostgreSQL. Uses Bun's `SQL`; no other dependencies.
-- **Exports**: `.` (server), `./client` (browser `send()`, `createClient`), `./events` (`defineEvents`, browser-safe), `./migration` (`up`/`down`)
+- **Exports**: `.` (server), `./client` (browser `send()`, `createClient`, `trackEngagement`), `./events` (`defineEvents`, browser-safe), `./migration` (`up`/`down`)
 - **Tables**: `analytics_event`, `analytics_salt`, created by the package's migration
 - **Side effects**: none at import. `createAnalytics()` only validates config; nothing is written until a request is recorded.
 - **Off in tests**: disabled when `NODE_ENV=test` unless `enabled: true` or `setEnabled(true)`
@@ -66,6 +66,7 @@ With the defaults, every rule below holds, which is why no consent banner is nee
 - **Never order events within an hour.** The `id` sequence still records insert order. Group and count by hour or coarser. Never show or export events in id order, and never add a finer-grained timestamp column.
 - **Retention is 13 months**, enforced by `purgeExpired()`.
 - **Bots, prefetches and HEAD requests are dropped**, and whoever `exclude` names (e.g. platform admins) is dropped at write time.
+- **Time on page is a band, never a duration.** `trackEngagement` sends one `page_engaged` per page view carrying `"0-5"`, `"5-30"`, `"30-120"`, `"120-600"` or `"600+"` seconds of visible time — no start or end time, and nothing kept in the browser between pages.
 
 ### What overriding a default changes
 
@@ -280,6 +281,27 @@ for (const el of document.querySelectorAll<HTMLElement>("[data-cta]")) {
 
 The untyped `send(name, props, { endpoint })` is still exported for a page with no registry to hand. Both post one beacon (falling back to a keepalive `fetch`), never throw, and store nothing in the browser. Each beacon also carries the page's path, `utm_source`/`utm_medium`/`utm_campaign` and `document.referrer`, so a click is attributed to the campaign that brought the visitor; all three are re-sanitised server-side exactly as a page view's are. In Billet's client tiers this is presentation-only: it changes no state the server owns.
 
+#### Time on page, and bots that pretend to be browsers
+
+The user-agent check only catches bots that say what they are. One line in the browser bundle catches most of the rest:
+
+```ts
+import { trackEngagement } from "@alexpricedev/billet-analytics/client";
+
+trackEngagement();
+```
+
+It times how long the page is visible and, when the page is first hidden (a tab switch, a navigation, a close), sends one built-in `page_engaged` beacon carrying the band. A background tab isn't counted, a page restored from the back/forward cache is timed afresh, and calling it twice on one page is harmless. Time spent after a reader comes back to a tab they left is not counted: the first hide is the last moment a mobile browser reliably runs script.
+
+A crawler that doesn't run JavaScript never sends one, and one that does almost always leaves inside five seconds. So the read helpers take `engagedFrom`: from that instant, a visitor counts only if one of their pages that day lasted five seconds or more.
+
+```ts
+const engagedFrom = await analytics.report.firstSeen("page_engaged");
+await analytics.report.kpis(period, { engagedFrom });
+```
+
+Passing `firstSeen("page_engaged")` keeps the days before the beacon shipped as they were, rather than reading them as empty. Load the bundle on **every** page a visitor can land on, sign-in and sign-up included: a page that never sends the beacon makes its visitors look like bots.
+
 #### When a beacon vanishes
 
 The endpoint answers 204 for everything, so a drop is invisible to the browser by design. Outside `NODE_ENV=production` and `test` the server prints the reason instead:
@@ -396,7 +418,7 @@ export const EVENTS = defineEvents({
 });
 ```
 
-A prop is `"string"` (must pass `SAFE_STRING`), `"number"` (finite), `"boolean"`, or a list of allowed strings. Anything else, and any key not listed, is dropped before it's written. `source: "client"` events may arrive through the endpoint; `"server"` ones never do. The built-in `page_view`, `form_submit` (`outcome`, `target`), `not_found` and `server_error` can't be redefined.
+A prop is `"string"` (must pass `SAFE_STRING`), `"number"` (finite), `"boolean"`, or a list of allowed strings. Anything else, and any key not listed, is dropped before it's written. `source: "client"` events may arrive through the endpoint; `"server"` ones never do. The built-in `page_view`, `form_submit` (`outcome`, `target`), `not_found`, `server_error` and the client-side `page_engaged` (`seconds`) can't be redefined.
 
 `label` is presentation only. The name stays the identifier a beacon sends and the column stores, so changing a label needs no migration and never touches stored rows. Leave it out and the name is humanised (`signup_requested` → "Signup requested"); set it when that split would read wrong (`cta_click` → "CTA click"). `analytics.lexicon` is the whole mapping, built-ins included, for a report to name an event without a query:
 
@@ -432,11 +454,19 @@ await analytics.report.breakdown(period, { prop: "id" }, { event: "cta_click" })
 
 await analytics.report.eventTallies(period);
 // [{ name, label, sources, count, visitors }, ...]
+
+await analytics.report.engagement(period);
+// [{ band: "0-5", count, visitors }, ...] all five bands in order, zeros included
+
+await analytics.report.firstSeen("page_engaged");
+// the hour it was first stored, or null
 ```
+
+`kpis`, `timeSeries` (as a third argument) and `breakdown` take `{ engagedFrom }` to leave out visitors who never stayed five seconds on a page, from that instant on ([Time on page](#time-on-page-and-bots-that-pretend-to-be-browsers)). `kpis`' named `counts` are never filtered: a domain event happened whoever caused it. `ENGAGEMENT_BANDS`, `ENGAGEMENT_BAND_LABELS` and `engagementBand(ms)` name the bands for a report.
 
 `breakdown` dimensions: `route`, `referrer_host`, `device`, `browser`, `utm_source`, `utm_medium`, `utm_campaign`, or `{ prop: "<key>" }` for one of an event's own props (rows without the key are skipped; the key must be a plain identifier). Visitor hashes rotate daily, so "visitors" over a range is the sum of daily uniques, the same number Plausible-style tools report. `eventTallies` returns both the stored `name` and its display `label`; a name that has since left the registry is humanised rather than shown raw.
 
-The pure helpers are exported too: `isBot`, `isPrefetch`, `classifyUserAgent`, `normalizePath`, `notFoundBucket`, `referrerHost`, `hostFromReferrer`, `utm`, `utmValue`, `SAFE_STRING`, `sanitizeProps`, `humanizeEventName`, `createLexicon`, `startOfDay`, `localDay`.
+The pure helpers are exported too: `isBot`, `isPrefetch`, `classifyUserAgent`, `normalizePath`, `notFoundBucket`, `referrerHost`, `hostFromReferrer`, `utm`, `utmValue`, `SAFE_STRING`, `sanitizeProps`, `humanizeEventName`, `createLexicon`, `engagementBand`, `startOfDay`, `localDay`.
 
 ## Development
 

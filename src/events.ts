@@ -46,7 +46,54 @@ export type ClientEventName<E extends EventRegistry> = {
 }[keyof E] &
   string;
 
-/** Recorded by `captureRequest`; a site's own registry can't redefine them. */
+/**
+ * How long a page was visible before the reader left it, in seconds, as one of
+ * five bands. A band rather than a number, so the beacon can't carry a
+ * timestamp-grade value, and the report reads as a fixed histogram.
+ */
+export const ENGAGEMENT_BANDS = [
+  "0-5",
+  "5-30",
+  "30-120",
+  "120-600",
+  "600+",
+] as const;
+
+export type EngagementBand = (typeof ENGAGEMENT_BANDS)[number];
+
+/** The band a reader under 5 seconds falls in: a bounce, or a bot that runs JavaScript. */
+export const BOUNCE_BAND: EngagementBand = "0-5";
+
+/** What a report shows for each band. */
+export const ENGAGEMENT_BAND_LABELS: Readonly<Record<EngagementBand, string>> =
+  {
+    "0-5": "Under 5 seconds",
+    "5-30": "5–30 seconds",
+    "30-120": "30 seconds – 2 minutes",
+    "120-600": "2–10 minutes",
+    "600+": "Over 10 minutes",
+  };
+
+// Each band's lower edge in milliseconds, longest first.
+const BAND_FLOORS: readonly (readonly [EngagementBand, number])[] = [
+  ["600+", 600_000],
+  ["120-600", 120_000],
+  ["30-120", 30_000],
+  ["5-30", 5_000],
+];
+
+/** The band for a visible time in milliseconds. */
+export const engagementBand = (visibleMs: number): EngagementBand => {
+  for (const [band, floor] of BAND_FLOORS) {
+    if (visibleMs >= floor) return band;
+  }
+  return BOUNCE_BAND;
+};
+
+/**
+ * Built in, so a site can't redefine them. The server events are recorded by
+ * `captureRequest`; `page_engaged` arrives from `trackEngagement` in the browser.
+ */
 export const BUILT_IN_EVENTS = {
   page_view: { source: "server", label: "Page view" },
   form_submit: {
@@ -59,6 +106,11 @@ export const BUILT_IN_EVENTS = {
   },
   not_found: { source: "server", label: "Not found" },
   server_error: { source: "server", label: "Server error" },
+  page_engaged: {
+    source: "client",
+    label: "Time on page",
+    props: { seconds: ENGAGEMENT_BANDS },
+  },
 } as const satisfies EventRegistry;
 
 export type BuiltInEvents = typeof BUILT_IN_EVENTS;

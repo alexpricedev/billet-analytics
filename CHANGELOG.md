@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0]
+
+Added
+
+- Time on page. `trackEngagement()` from `./client` times how long a page is visible and, when it is first hidden, sends one `page_engaged` beacon carrying a band of seconds: `"0-5"`, `"5-30"`, `"30-120"`, `"120-600"` or `"600+"`. A band, so no duration or timestamp leaves the browser; nothing is stored there.
+- `page_engaged` is a built-in client event (label "Time on page"), accepted by the endpoint whatever a site registers.
+- `report.engagement(period)`: every band in order, with zeros.
+- `engagedFrom` on `kpis`, `timeSeries` (third argument) and `breakdown`: from that instant, count only visitors with a page of five seconds or more that day. Catches the crawlers the user-agent check can't — they don't run JavaScript, or they leave at once. `kpis`' named `counts` are never filtered.
+- `report.firstSeen(name)`: the hour an event was first stored, so `engagedFrom` can start when the beacon did.
+- `ENGAGEMENT_BANDS`, `ENGAGEMENT_BAND_LABELS`, `BOUNCE_BAND` and `engagementBand(ms)`.
+
+Breaking changes
+
+- A site registry that defines its own `page_engaged` now throws at `createAnalytics`, as any built-in name does. Rename it.
+
 ## [0.3.0]
 
 Added
